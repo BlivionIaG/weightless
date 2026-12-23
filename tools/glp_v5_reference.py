@@ -6,181 +6,199 @@ property tests use one definition.
 
 Only the Python standard library is used.
 """
-from __future__ import annotations
-
 import hashlib
 import math
 import struct
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence
 
-Vec = List[float]
-Mat = List[List[float]]
+Vec = Sequence[float]
+Mat = Sequence[Sequence[float]]
 
 
 class GlpV5Error(ValueError):
-    """A v5 file or argument violates the proposal."""
+    """A file, tensor, or runtime value violates the v5 contract."""
 
 
-# ---------------------------------------------------------------------------
-# vector helpers
-# ---------------------------------------------------------------------------
+def _check_len(a: Vec, b: Vec) -> None:
+    if len(a) != len(b):
+        raise GlpV5Error("vector length mismatch: %d != %d" % (len(a), len(b)))
 
-def dot(a: Sequence[float], b: Sequence[float]) -> float:
+
+def dot(a: Vec, b: Vec) -> float:
+    _check_len(a, b)
     return math.fsum(x * y for x, y in zip(a, b))
 
 
-def norm(a: Sequence[float]) -> float:
+def norm(a: Vec) -> float:
     return math.sqrt(dot(a, a))
 
 
-def unit(a: Sequence[float]) -> Vec:
+def unit(a: Vec) -> List[float]:
     n = norm(a)
     if n == 0.0:
         raise GlpV5Error("zero vector")
     return [x / n for x in a]
 
 
-def sub(a: Sequence[float], b: Sequence[float]) -> Vec:
+def sub(a: Vec, b: Vec) -> List[float]:
+    _check_len(a, b)
     return [x - y for x, y in zip(a, b)]
 
 
-def add(a: Sequence[float], b: Sequence[float]) -> Vec:
-    return [x + y for x, y in zip(a, b)]
-
-
-def scaled(a: Sequence[float], s: float) -> Vec:
-    return [x * s for x in a]
-
-
-def axpy(s: float, x: Sequence[float], y: Sequence[float]) -> Vec:
+def add_scaled(s: float, x: Vec, y: Vec) -> List[float]:
+    """Return x + s*y. The name states the operation, not the BLAS order."""
+    _check_len(x, y)
     return [xi + s * yi for xi, yi in zip(x, y)]
 
 
-# ---------------------------------------------------------------------------
-# modes
-# ---------------------------------------------------------------------------
-
-def centered_direction(u: Sequence[float], center: Sequence[float]) -> Vec:
-    """u_c = unit(u - (u.c / c.c) c).  GLP v5 section 2.2."""
-    cc = dot(center, center)
-    if cc <= 0.0:
-        raise GlpV5Error("center must be nonzero")
-    return unit(sub(u, scaled(center, dot(u, center) / cc)))
+def scaled(a: Vec, s: float) -> List[float]:
+    return [x * s for x in a]
 
 
-def project(h: Sequence[float], u: Sequence[float], alpha: float = 1.0) -> Vec:
-    """v4 orthogonal projection."""
-    return axpy(-alpha * dot(h, u), h, u)
-
-
-def project_centered(h: Sequence[float], u: Sequence[float],
-                     center: Sequence[float], alpha: float = 1.0) -> Vec:
-    """v5 centered ablation."""
-    return project(h, centered_direction(u, center), alpha)
-
-
-def set_coordinate(h: Sequence[float], u: Sequence[float], a: float, b: float,
-                   alpha: float) -> Vec:
-    """v5 parameterized steering, rank 1.  GLP v5 section 3.2."""
-    if not -1.0 <= alpha <= 1.0:
-        raise GlpV5Error("set alpha outside [-1, 1]")
-    t = ((1.0 + alpha) / 2.0) * a + ((1.0 - alpha) / 2.0) * b
-    return axpy(t - dot(h, u), h, u)
-
-
-def set_rank(h: Sequence[float], us: Sequence[Sequence[float]],
-             a: Sequence[float], b: Sequence[float],
-             alphas: Sequence[float]) -> Vec:
-    """v5 set on an orthonormal rank-k basis."""
-    if not (len(us) == len(a) == len(b) == len(alphas)):
-        raise GlpV5Error("rank mismatch")
-    out = list(h)
-    for u, aj, bj, alpha in zip(us, a, b, alphas):
-        out = set_coordinate(out, u, aj, bj, alpha)
-    return out
-
-
-def is_orthonormal(us: Sequence[Sequence[float]], tol: float = 1e-3) -> bool:
-    k = len(us)
-    for i in range(k):
-        for j in range(k):
-            target = 1.0 if i == j else 0.0
-            if abs(dot(us[i], us[j]) - target) > tol:
+def is_orthonormal(columns: Sequence[Vec], tol: float = 1e-3) -> bool:
+    if not columns:
+        return False
+    width = len(columns[0])
+    for col in columns:
+        if len(col) != width:
+            return False
+    for i, a in enumerate(columns):
+        for j, b in enumerate(columns):
+            want = 1.0 if i == j else 0.0
+            if abs(dot(a, b) - want) > tol:
                 return False
     return True
 
 
-def solve(matrix: Sequence[Sequence[float]], rhs: Sequence[float]) -> Vec:
-    """Gaussian elimination with partial pivoting; small k only."""
-    n = len(matrix)
-    if len(rhs) != n or any(len(row) != n for row in matrix):
+def solve(a: Mat, b: Vec) -> List[float]:
+    """Gaussian elimination with partial pivoting; k is small."""
+    n = len(a)
+    if len(b) != n or any(len(row) != n for row in a):
         raise GlpV5Error("matrix shape mismatch")
-    a = [list(row) + [rhs[i]] for i, row in enumerate(matrix)]
+    m = [list(row) + [b[i]] for i, row in enumerate(a)]
     for col in range(n):
-        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
-        if abs(a[pivot][col]) < 1e-12:
+        pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) <= 1e-12:
             raise GlpV5Error("singular matrix")
-        a[col], a[pivot] = a[pivot], a[col]
-        pv = a[col][col]
-        for r in range(col + 1, n):
-            factor = a[r][col] / pv
-            if factor == 0.0:
+        m[col], m[pivot] = m[pivot], m[col]
+        pv = m[col][col]
+        for j in range(col, n + 1):
+            m[col][j] /= pv
+        for r in range(n):
+            if r == col:
                 continue
-            for c in range(col, n + 1):
-                a[r][c] -= factor * a[col][c]
-    out = [0.0] * n
-    for r in range(n - 1, -1, -1):
-        out[r] = (a[r][n] - math.fsum(a[r][c] * out[c]
-                                      for c in range(r + 1, n))) / a[r][r]
+            f = m[r][col]
+            if f == 0.0:
+                continue
+            for j in range(col, n + 1):
+                m[r][j] -= f * m[col][j]
+    return [m[i][n] for i in range(n)]
+
+
+def condition_inf(a: Mat) -> float:
+    n = len(a)
+    if n == 0 or any(len(row) != n for row in a):
+        raise GlpV5Error("matrix shape mismatch")
+    inv_cols = []
+    for j in range(n):
+        e = [1.0 if i == j else 0.0 for i in range(n)]
+        inv_cols.append(solve(a, e))
+    inv = [[inv_cols[j][i] for j in range(n)] for i in range(n)]
+    norm_a = max(sum(abs(x) for x in row) for row in a)
+    norm_inv = max(sum(abs(x) for x in row) for row in inv)
+    return norm_a * norm_inv
+
+
+def set_coordinate(h: Vec, u: Vec, a: float, b: float,
+                   alpha: float) -> List[float]:
+    """Set the coordinate h·u to the anchor map t(alpha)."""
+    if not -1.0 <= alpha <= 1.0:
+        raise GlpV5Error("alpha outside [-1, 1]")
+    _check_len(h, u)
+    t = ((1.0 + alpha) / 2.0) * a + ((1.0 - alpha) / 2.0) * b
+    return add_scaled(t - dot(h, u), h, u)
+
+
+def set_rank(h: Vec, us: Sequence[Vec], a: Sequence[float],
+             b: Sequence[float], alphas: Sequence[float]) -> List[float]:
+    """Simultaneous rank-k coordinate set on an orthonormal basis."""
+    if not is_orthonormal(us):
+        raise GlpV5Error("set rank-k directions are not orthonormal")
+    if not (len(us) == len(a) == len(b) == len(alphas)):
+        raise GlpV5Error("rank-k argument length mismatch")
+    if any(not -1.0 <= al <= 1.0 for al in alphas):
+        raise GlpV5Error("alpha outside [-1, 1]")
+    _check_len(h, us[0])
+    out = list(h)
+    for u, aj, bj, al in zip(us, a, b, alphas):
+        t = ((1.0 + al) / 2.0) * aj + ((1.0 - al) / 2.0) * bj
+        out = add_scaled(t - dot(h, u), out, u)
     return out
 
 
-def basis_apply(x: Sequence[float], Q: Sequence[Sequence[float]],
-                V: Sequence[Sequence[float]], a: Sequence[float],
-                b: Sequence[float], alphas: Sequence[float],
-                center: Optional[Sequence[float]] = None) -> Vec:
-    """v5 basis composition.  GLP v5 section 4.2."""
+def basis_apply(h: Vec, Q: Sequence[Vec], V: Optional[Mat],
+                a: Sequence[float], b: Sequence[float],
+                alphas: Sequence[float],
+                mix: Optional[Sequence[float]] = None) -> List[float]:
+    """One simultaneous orthogonal-basis transform.
+
+    Q is a list of k orthonormal columns. V is an optional k x k row-major
+    matrix mapping basis coordinates to attribute coordinates. mix defaults
+    to all ones; mix[j] = 0 preserves attribute j.
+    """
     k = len(Q)
-    if len(V) != k or any(len(row) != k for row in V):
-        raise GlpV5Error("V must be k x k")
-    if not (len(a) == len(b) == len(alphas) == k):
-        raise GlpV5Error("basis target/alpha length mismatch")
+    if k == 0:
+        raise GlpV5Error("empty basis")
     if not is_orthonormal(Q):
-        raise GlpV5Error("basis Q is not orthonormal")
-    c = list(center) if center is not None else [0.0] * len(x)
-    xc = sub(x, c)
-    q = [dot(xc, qj) for qj in Q]
-    # V must be invertible. solve(V, q) is the coordinate map; discard the
-    # result, the transform below uses V z' directly.
-    solve(V, q)
-    r = list(xc)
-    for qj, col in zip(q, Q):
-        r = axpy(-qj, r, col)
+        raise GlpV5Error("Q is not orthonormal")
+    if not (len(a) == len(b) == len(alphas) == k):
+        raise GlpV5Error("basis argument length mismatch")
     if any(not -1.0 <= al <= 1.0 for al in alphas):
-        raise GlpV5Error("basis alpha outside [-1, 1]")
-    zp = [((1.0 + al) / 2.0) * aj + ((1.0 - al) / 2.0) * bj
-          for aj, bj, al in zip(a, b, alphas)]
+        raise GlpV5Error("alpha outside [-1, 1]")
+    if mix is None:
+        mix = [1.0] * k
+    if len(mix) != k or any(not 0.0 <= m <= 1.0 for m in mix):
+        raise GlpV5Error("mix outside [0, 1]")
+    if V is None:
+        V = [[1.0 if i == j else 0.0 for j in range(k)] for i in range(k)]
+    if len(V) != k or any(len(row) != k for row in V):
+        raise GlpV5Error("V shape mismatch")
+    if condition_inf(V) > 1e4:
+        raise GlpV5Error("V is ill-conditioned")
+
+    q = [dot(h, col) for col in Q]
+    r = list(h)
+    for qj, col in zip(q, Q):
+        r = add_scaled(-qj, r, col)
+    z = solve(V, q)
+    zp = [(1.0 - m) * zj + m * (((1.0 + al) / 2.0) * aj +
+                                ((1.0 - al) / 2.0) * bj)
+          for zj, m, aj, bj, al in zip(z, mix, a, b, alphas)]
     y = [dot(row, zp) for row in V]
     out = list(r)
     for yj, col in zip(y, Q):
-        out = axpy(yj, out, col)
-    return add(out, c)
+        out = add_scaled(yj, out, col)
+    return out
 
 
-# ---------------------------------------------------------------------------
-# gates
-# ---------------------------------------------------------------------------
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
 
-def gate_linear(h: Sequence[float], w: Sequence[float], b: float,
+
+def gate_linear(h: Vec, w: Vec, b: float,
                 activation: str = "identity") -> float:
+    _check_len(h, w)
     g = dot(h, w) + b
     if activation == "identity":
         return g
     if activation == "sigmoid":
-        return 1.0 / (1.0 + math.exp(-g))
+        return _sigmoid(g)
     if activation == "relu":
         return max(0.0, g)
-    raise GlpV5Error("unknown gate activation: %s" % activation)
+    raise GlpV5Error("unknown activation %s" % activation)
 
 
 def _logpdf(x: float, mu: float, sigma: float) -> float:
@@ -190,168 +208,207 @@ def _logpdf(x: float, mu: float, sigma: float) -> float:
     return -0.5 * z * z - math.log(sigma) - 0.5 * math.log(2.0 * math.pi)
 
 
-def gate_posterior(h: Sequence[float], mask: Sequence[float],
-                   mu_pos: Sequence[float], mu_neg: Sequence[float],
-                   sigma_pos: Sequence[float], sigma_neg: Sequence[float],
-                   hard: bool = False) -> Vec:
+def gate_posterior(h: Vec, mask: Vec, mu_trigger: Vec, mu_base: Vec,
+                   sigma_trigger: Vec, sigma_base: Vec,
+                   hard: bool = False) -> List[float]:
+    _check_len(h, mask)
+    for vec in (mu_trigger, mu_base, sigma_trigger, sigma_base):
+        _check_len(h, vec)
     out = []
-    for hd, m, mp, mn, sp, sn in zip(h, mask, mu_pos, mu_neg,
-                                     sigma_pos, sigma_neg):
+    for hd, m, mt, mb, st, sb in zip(h, mask, mu_trigger, mu_base,
+                                     sigma_trigger, sigma_base):
+        if m not in (0.0, 1.0):
+            raise GlpV5Error("mask must be 0 or 1")
+        if st <= 0.0 or sb <= 0.0:
+            raise GlpV5Error("sigma must be positive")
         if m == 0.0:
             out.append(0.0)
             continue
-        lr = _logpdf(hd, mp, sp) - _logpdf(hd, mn, sn)
-        if hard:
-            out.append(1.0 if lr > 0.0 else 0.0)
-        else:
-            out.append(1.0 / (1.0 + math.exp(-lr)))
+        lr = _logpdf(hd, mt, st) - _logpdf(hd, mb, sb)
+        out.append((1.0 if lr > 0.0 else 0.0) if hard else _sigmoid(lr))
     return out
 
 
-def gated_add(h: Sequence[float], u: Sequence[float], alpha: float,
-              g: Sequence[float]) -> Vec:
-    """v5 posterior gate on add: h_d += alpha * g_d * u_d."""
+def gated_add(h: Vec, u: Vec, alpha: float, g: Vec) -> List[float]:
+    _check_len(h, u)
+    _check_len(h, g)
     return [hd + alpha * gd * ud for hd, gd, ud in zip(h, g, u)]
 
 
 # ---------------------------------------------------------------------------
-# logits site
+# Canonical hashing
 # ---------------------------------------------------------------------------
 
-def logits_footprint(u: Sequence[float], gain: Sequence[float],
-                     W_U: Sequence[Sequence[float]]) -> Vec:
-    gu = [g * ui for g, ui in zip(gain, u)]
-    return [dot(row, gu) for row in W_U]
-
-
-def apply_logits(logits: Sequence[float], h: Sequence[float],
-                 u: Sequence[float], gain: Sequence[float],
-                 W_U: Sequence[Sequence[float]], alpha: float = 1.0) -> Vec:
-    """logits -= alpha * (h.u) * W_U (gain * u)."""
-    s = alpha * dot(h, u)
-    return [lg - s * fp for lg, fp in
-            zip(logits, logits_footprint(u, gain, W_U))]
-
-
-# ---------------------------------------------------------------------------
-# hashing order
-# ---------------------------------------------------------------------------
-
-GROUPS = ("direction.", "probe.", "center.", "target.", "basis.", "gate.")
-
-
-def _group(name: str) -> int:
-    for i, prefix in enumerate(GROUPS):
-        if name.startswith(prefix):
-            return i
-    raise GlpV5Error("tensor is not part of a v5 hash group: %s" % name)
+_GROUPS = ("direction.", "probe.", "target.", "basis.", "gate.")
 
 
 def _ints(name: str) -> List[int]:
     return [int(part) for part in name.split(".") if part.isdigit()]
 
 
-def canonical_order(names: Iterable[str]) -> List[str]:
-    """Numeric (layer, direction, name) order, grouped as in GLP v5 section 9."""
-    def key(name: str):
-        ints = _ints(name)
-        layer = ints[0] if ints else 0
-        direction = ints[1] if len(ints) > 1 else 0
-        return (_group(name), layer, direction, name)
+def _group(name: str) -> int:
+    for i, prefix in enumerate(_GROUPS):
+        if name.startswith(prefix):
+            return i
+    return len(_GROUPS)
 
+
+def canonical_order(names: Iterable[str]) -> List[str]:
+    """v5 group order; absent direction index is 0, or -1 for basis."""
+    def key(name: str):
+        group = _group(name)
+        ints = _ints(name)
+        layer = ints[0] if ints else -1
+        if group == 3:  # basis
+            index = ints[1] if len(ints) > 1 else -1
+        else:
+            index = ints[1] if len(ints) > 1 else 0
+        return (group, layer, index, name)
     return sorted(names, key=key)
 
 
-def content_sha256(tensors: Dict[str, Sequence[float]]) -> str:
-    """Canonical v5 hash over the present tensors."""
-    digest = hashlib.sha256()
-    for name in canonical_order(tensors):
+def content_sha256(tensors: Dict[str, Vec]) -> str:
+    h = hashlib.sha256()
+    for name in canonical_order(tensors.keys()):
         for value in tensors[name]:
-            digest.update(struct.pack("<f", float(value)))
-    return digest.hexdigest()
+            h.update(struct.pack("<f", float(value)))
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
-# conformance checks used by the tests
+# Mechanical conformance checks
 # ---------------------------------------------------------------------------
 
-V5_KEYS = {
-    "glp.gate", "glp.gate.scope", "glp.gate.phase", "glp.gate.activation",
-    "glp.gate.hard", "glp.contrast_kind", "glp.capture_sha256",
+_V5_SEMANTIC_KEYS = {
+    "glp.enabled", "glp.gate", "glp.gate.activation", "glp.gate.hard",
+}
+_V5_REJECTED_KEYS = {
+    "glp.gate.phase", "glp.gate.scope", "glp.clamp_tau", "glp.layer_taus",
+}
+_INFO_KEYS = {
+    "glp.centered", "glp.contrast_kind", "glp.capture_sha256",
     "glp.estimator", "glp.diagnostics", "glp.language_pair",
     "glp.validation_json",
 }
-
-
-def _direction_layers(tensors: Iterable[str]) -> List[Tuple[int, int]]:
-    out = []
-    for name in tensors:
-        if name.startswith("direction."):
-            ints = _ints(name)
-            out.append((ints[0], ints[1] if len(ints) > 1 else 0))
-    return sorted(set(out))
+_HOOKS = {
+    "ffn_out_pre_residual", "attn_out_pre_residual",
+    "residual_stream_post_layer", "hc_fold_pre_engram",
+}
 
 
 def _has(tensors: Iterable[str], prefix: str) -> bool:
     return any(name.startswith(prefix) for name in tensors)
 
 
-def _scales_positive(meta: Dict[str, str]) -> bool:
+def _is_v5_tensor(name: str) -> bool:
+    return name.startswith(("target.", "basis.", "gate.", "center."))
+
+
+def _bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value in ("true", "1", 1, "True"):
+        return True
+    if value in ("false", "0", 0, "False"):
+        return False
+    raise GlpV5Error("expected a bool, got %r" % (value,))
+
+
+def _direction_layers(tensors: Iterable[str]):
+    out = []
+    for name in tensors:
+        if not name.startswith("direction."):
+            continue
+        ints = _ints(name)
+        if not ints:
+            continue
+        out.append((ints[0], ints[1] if len(ints) > 1 else 0))
+    return out
+
+
+def _finite(value, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise GlpV5Error("%s is not a number" % label)
+    if not math.isfinite(number):
+        raise GlpV5Error("%s is not finite" % label)
+    return number
+
+
+def _scales_ok(meta: Dict[str, str]) -> bool:
     for item in meta.get("glp.dir_scales", "").split(","):
         item = item.strip()
-        if item and float(item) <= 0.0:
+        if item and _finite(item, "dir_scales") < 0.0:
             return False
     for item in meta.get("glp.layer_scales", "").split(","):
         item = item.strip()
         if not item:
             continue
-        value = float(item.split(":", 1)[1])
-        if value <= 0.0:
+        value = _finite(item.split(":", 1)[1], "layer_scales")
+        if value < 0.0:
             return False
     return True
 
 
 def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
-    """Mechanical v5 checks.  Values and shapes are checked by the reader."""
+    """Mechanical v5 checks. Values and shapes are checked by the reader."""
     tensors = list(tensors)
-    version = int(meta.get("glp.spec_version", 0))
-    if version > 5:
+    if "glp.spec_version" not in meta:
+        raise GlpV5Error("glp.spec_version is required")
+    version = int(meta["glp.spec_version"])
+    if version < 1 or version > 5:
         raise GlpV5Error("unsupported spec_version %d" % version)
-
-    v5_meta = [key for key in meta if key in V5_KEYS]
-    v5_tensors = [name for name in tensors
-                  if name.startswith(("center.", "target.", "basis.", "gate."))]
-    if version < 5 and (v5_meta or v5_tensors):
-        raise GlpV5Error("v5 key or tensor in a pre-v5 file")
-    if version < 5:
-        return
-
-    mode = meta.get("glp.mode", "project")
+    if "glp.mode" not in meta:
+        raise GlpV5Error("glp.mode is required")
+    mode = meta["glp.mode"]
     if mode not in ("add", "project", "set", "basis"):
         raise GlpV5Error("unknown mode %s" % mode)
-    if "glp.clamp_tau" in meta or "glp.layer_taus" in meta:
-        raise GlpV5Error("clamp thresholds are reserved in v5")
-    if meta.get("glp.hook_point") == "hc_fold_pre_engram":
+
+    hook = meta.get("glp.hook_point")
+    if hook is not None and hook not in _HOOKS:
+        raise GlpV5Error("unknown hook_point %s" % hook)
+
+    if version < 5:
+        for key in _V5_SEMANTIC_KEYS | _V5_REJECTED_KEYS:
+            if key in meta:
+                raise GlpV5Error("%s requires spec_version 5" % key)
+        for name in tensors:
+            if _is_v5_tensor(name):
+                raise GlpV5Error("%s requires spec_version 5" % name)
+        if mode in ("set", "basis"):
+            raise GlpV5Error("mode %s requires spec_version 5" % mode)
+        return
+
+    for key in _V5_REJECTED_KEYS:
+        if key in meta:
+            raise GlpV5Error("%s is not a v5 key" % key)
+    if _has(tensors, "center."):
+        raise GlpV5Error("center.* is not a v5 tensor")
+    if hook == "logits_post_norm":
+        raise GlpV5Error("logits_post_norm is not a v5 hook")
+    if hook == "hc_fold_pre_engram":
         convention = meta.get("glp.stream_convention")
         if convention not in (None, "mean"):
             raise GlpV5Error("fold site admits only the mean convention")
+
+    if any(_ints(name) and _ints(name)[0] == 0 for name in tensors):
+        if hook != "residual_stream_post_layer":
+            raise GlpV5Error("layer 0 requires residual_stream_post_layer")
 
     gate = meta.get("glp.gate", "none")
     if gate not in ("none", "linear", "posterior"):
         raise GlpV5Error("unknown or reserved gate %s" % gate)
     if gate == "none" and _has(tensors, "gate."):
         raise GlpV5Error("gate tensors without glp.gate")
-    if gate == "posterior" and mode != "add":
-        raise GlpV5Error("posterior gate is defined for add only")
-    if gate != "none" and meta.get("glp.gate.phase", "both") not in (
-            "both", "prefill", "decode"):
-        raise GlpV5Error("unknown gate phase")
+    if gate != "none" and mode in ("set", "basis"):
+        raise GlpV5Error("gates are defined for add/project only")
+    if gate != "none" and hook == "hc_fold_pre_engram":
+        raise GlpV5Error("gates are undefined at a fold site")
     if gate == "linear":
-        if meta.get("glp.gate.activation", "identity") not in (
-                "identity", "sigmoid", "relu"):
+        activation = meta.get("glp.gate.activation", "identity")
+        if activation not in ("identity", "sigmoid", "relu"):
             raise GlpV5Error("unknown gate activation")
-        if meta.get("glp.gate.scope", "token") != "token":
-            raise GlpV5Error("linear gate requires scope=token")
         if "glp.gate.hard" in meta:
             raise GlpV5Error("hard is defined for posterior only")
         for layer, direction in _direction_layers(tensors):
@@ -361,68 +418,96 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
                     raise GlpV5Error("linear gate is missing %s%d%s" %
                                      (prefix, layer, suffix))
     if gate == "posterior":
-        if meta.get("glp.gate.scope", "token") != "dimension":
-            raise GlpV5Error("posterior gate requires scope=dimension")
-        if meta.get("glp.gate.hard", "0") not in ("0", "1"):
-            raise GlpV5Error("unknown hard value")
+        if mode != "add":
+            raise GlpV5Error("posterior gate is defined for add only")
         if "glp.gate.activation" in meta:
             raise GlpV5Error("activation is defined for linear only")
+        _bool(meta.get("glp.gate.hard", "false"))
         for layer, direction in _direction_layers(tensors):
             suffix = ".%d" % direction if direction else ""
-            for prefix in ("gate.mask.", "gate.mu_pos.", "gate.mu_neg.",
-                           "gate.sigma_pos.", "gate.sigma_neg."):
+            for prefix in ("gate.mask.", "gate.mu_trigger.",
+                           "gate.mu_base.", "gate.sigma_trigger.",
+                           "gate.sigma_base."):
                 if "%s%d%s" % (prefix, layer, suffix) not in tensors:
                     raise GlpV5Error("posterior gate is missing %s%d%s" %
                                      (prefix, layer, suffix))
 
+    if meta.get("glp.clamp") not in (None, "none") and mode != "project":
+        raise GlpV5Error("clamp is defined for project only")
+    if (_has(tensors, "probe.") or "glp.layer_biases" in meta) and \
+            mode != "project":
+        raise GlpV5Error("probes and biases are defined for project only")
+    if "glp.layer_biases" in meta and not _has(tensors, "probe."):
+        raise GlpV5Error("layer_biases requires probes")
+
     if mode == "set":
-        if meta.get("glp.clamp") not in (None, "none"):
-            raise GlpV5Error("set does not combine with clamp")
-        if _has(tensors, "probe.") or "glp.layer_biases" in meta:
-            raise GlpV5Error("set does not combine with probes or biases")
+        if hook == "hc_fold_pre_engram":
+            raise GlpV5Error("set is undefined at a fold site")
+        if meta.get("glp.stream_convention") not in (None, "mean"):
+            raise GlpV5Error("set admits only the mean convention")
+        rank = int(meta.get("glp.rank", 1))
+        if rank < 1:
+            raise GlpV5Error("rank must be >= 1")
+        if rank > 1 and _bool(meta.get("glp.orthonormal", "false")) is False:
+            raise GlpV5Error("set rank > 1 requires glp.orthonormal = true")
         for layer, direction in _direction_layers(tensors):
             suffix = ".%d" % direction if direction else ""
             for prefix in ("target.pos.", "target.neg."):
                 if "%s%d%s" % (prefix, layer, suffix) not in tensors:
                     raise GlpV5Error("set is missing %s%d%s" %
                                      (prefix, layer, suffix))
+        if not _direction_layers(tensors):
+            raise GlpV5Error("set requires directions")
 
     if mode == "basis":
-        if meta.get("glp.clamp") not in (None, "none"):
-            raise GlpV5Error("basis does not combine with clamp")
-        if _has(tensors, "probe.") or "glp.layer_biases" in meta:
-            raise GlpV5Error("basis does not combine with probes or biases")
+        if hook == "hc_fold_pre_engram":
+            raise GlpV5Error("basis is undefined at a fold site")
+        if meta.get("glp.stream_convention") not in (None, "mean"):
+            raise GlpV5Error("basis admits only the mean convention")
+        if _has(tensors, "direction."):
+            raise GlpV5Error("basis uses basis.Q, not direction.*")
         if "glp.rank" not in meta:
             raise GlpV5Error("basis requires glp.rank")
         rank = int(meta["glp.rank"])
+        if rank < 1:
+            raise GlpV5Error("rank must be >= 1")
+        if _bool(meta.get("glp.orthonormal", "false")) is False:
+            raise GlpV5Error("basis requires glp.orthonormal = true")
         layers = sorted({_ints(name)[0] for name in tensors
                          if name.startswith("basis.Q.")})
         if not layers:
             raise GlpV5Error("basis has no basis.Q tensors")
+        for name in tensors:
+            if name.startswith("basis.Q."):
+                ints = _ints(name)
+                if len(ints) > 1 and ints[1] >= rank:
+                    raise GlpV5Error("basis.Q index out of range: %s" % name)
         for layer in layers:
             for j in range(rank):
                 if "basis.Q.%d.%d" % (layer, j) not in tensors:
                     raise GlpV5Error("basis is missing Q.%d.%d" % (layer, j))
-            for name in ("basis.V.%d" % layer, "basis.target.pos.%d" % layer,
+            for name in ("basis.target.pos.%d" % layer,
                          "basis.target.neg.%d" % layer):
                 if name not in tensors:
                     raise GlpV5Error("basis is missing %s" % name)
 
-    if mode in ("add", "project", "set") and _has(tensors, "basis."):
-        raise GlpV5Error("basis tensors outside mode=basis")
-    if mode in ("add", "project", "basis") and _has(tensors, "target."):
+    if mode != "set" and _has(tensors, "target."):
         raise GlpV5Error("target tensors outside mode=set")
-    if mode not in ("project", "basis") and _has(tensors, "center."):
-        raise GlpV5Error("center tensors outside project or basis")
-
-    if meta.get("glp.hook_point") == "logits_post_norm" and mode != "project":
-        raise GlpV5Error("logits_post_norm is defined for project only")
+    if mode != "basis" and _has(tensors, "basis."):
+        raise GlpV5Error("basis tensors outside mode=basis")
 
     if meta.get("glp.clamp") == "relu":
-        if not _scales_positive(meta):
-            raise GlpV5Error("relu requires positive scales")
-        if float(meta.get("glp.alpha_default", 1.0)) < 0.0:
+        if not _scales_ok(meta):
+            raise GlpV5Error("relu requires non-negative scales")
+        alpha_default = _finite(meta.get("glp.alpha_default", 1.0),
+                                "alpha_default")
+        if alpha_default < 0.0:
             raise GlpV5Error("relu requires a non-negative alpha_default")
         if gate == "linear" and meta.get(
                 "glp.gate.activation", "identity") not in ("sigmoid", "relu"):
             raise GlpV5Error("relu requires a non-negative gate activation")
+
+    if "glp.alpha_default" in meta:
+        _finite(meta["glp.alpha_default"], "alpha_default")
+    if "glp.enabled" in meta:
+        _bool(meta["glp.enabled"])
