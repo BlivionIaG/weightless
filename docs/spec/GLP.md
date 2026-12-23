@@ -536,17 +536,22 @@ is k; `glp.orthonormal=true`.
 
 ```
 q      = Q^T h
-r      = h - Q q
 z      = V^{-1} q
+G      = Q^T Q
 z'_j   = (1 - m_j) z_j + m_j t_j(alpha_j)
-h'     = r + sum_j (V z')_j Q_j
+h'     = h + Q G^{-1} V (z' - z)
 ```
 
 `V[i][j]` is the weight of attribute j in basis coordinate i (`q = V z`);
 column j is attribute j expressed in `Q`. `V` must be invertible with
 `cond_inf(V) = ||V||_inf ||V^{-1}||_inf <= 1e4`. `m_j` is in `[0,1]`;
 `m_j = 0` preserves attribute j, `m_j = 1` sets it. `alpha_j` follows `set`.
-The transform is idempotent when every `m_j = 1`; `0 < m_j < 1` is a
+
+`G = Q^T Q` is invertible; an accepted `Q` (1e-3 orthonormality tolerance)
+gives `G` near `I`, but a reader must not assume `G = I`. For exactly
+orthonormal `Q`, `G = I`, `r = h - Q q`, and the update reduces to
+`h' = r + Q V z'`. The Gram-aware form sets `Q^T h' = V z'` for tolerated `Q`
+error, so the transform is idempotent when every `m_j = 1`; `0 < m_j < 1` is a
 contraction and a second application changes the state; all-zero mix is the
 identity.
 
@@ -813,8 +818,9 @@ A conforming reader **must**:
     `cond_inf <= 1e4`, k-vector targets, `mix` in `[0,1]`, `alpha_j` in
     `[-1,1]`, no clamp/probe/bias/gate, `glp.stream_convention` absent or
     `mean`, and no fold site. `basis.V`, `basis.mix` and `basis.target` must
-    belong to a layer with `basis.Q`. `basis` is idempotent only when every
-    `mix = 1`.
+    belong to a layer with `basis.Q`. Apply the Gram update
+    `h += Q G^{-1} V (z' - z)` with `G = Q^T Q`; do not assume `G = I`.
+    `basis` is idempotent only when every `mix = 1`.
 21. For `glp.gate`: require v5 and `mode = add|project`; reject it with
     `set`/`basis` or a fold site. `linear` requires `gate.w`/`gate.b` for every
     direction; `posterior` is `add` only and requires mask/mu/sigma for every
