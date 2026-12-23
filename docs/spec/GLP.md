@@ -11,6 +11,10 @@
 | Canonical specification | [weightle.ss/spec](https://weightle.ss/spec/) · [Markdown source](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) |
 | Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
 
+> **Draft v5 (proposal, not the current format):**
+> [GLP-v5.md](GLP-v5.md) adds centered ablation, parameterized steering,
+> memoryless gates, basis composition, and an optional logits site.
+
 A **GLP vector** (GGUF Layer Projection — put your model on GLP and it comes
 back weightless) is a few hundred KB of per-layer directions that change
 a model's behaviour at inference time without touching its weights. GLP specifies
