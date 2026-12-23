@@ -41,7 +41,7 @@ field and `5` in `glp.spec_version`.
 | [v2](https://github.com/msuiche/weightless/commit/89121ae289b7da0c4b77a18ed4c436b73d54ba35) | 2026-09-11 | Matt Suiche | Added orthonormal sets of directions per layer (rank-k) and per-direction and per-layer strength multipliers. |
 | [v3](https://github.com/msuiche/weightless/commit/c435392d53b0c61b08617caab0ebdbddd0399f4e) | 2026-10-29 | Matt Suiche | Defined `hc_fold_pre_engram` for multi-copy streams, including the layer mapping, projection of the mean and paired attention writer. |
 | [v4](https://github.com/msuiche/weightless/pull/38) | 2026-12-15 | Duncan Ogilvie | Added half-space clamping, explicit stream conventions and oblique projection with separate read probes and optional layer biases. Extended hashing and prefix-cache requirements. |
-| v5 | 2026-12-23 | This proposal | Added parameterized strength (`set`), basis composition (`basis`), a linear token gate, `glp.enabled`, and the v5 naming, hashing and prefix-cache rules. |
+| v5 | 2026-12-23 | This proposal | Added parameterized strength (`set`), basis composition (`basis`), linear gates on every v5 mode, `glp.enabled`, producer calibration, and the v5 naming, hashing and prefix-cache rules. |
 
 Matt Suiche [named the format GLP](https://github.com/msuiche/weightless/commit/78e98b9caa8e0e212e84c632a65bc286d911200a)
 on August 22, five days after the internal draft. For v4, Suiche [drafted the initial changes](https://github.com/msuiche/weightless/pull/35)
@@ -174,7 +174,7 @@ applier decides where a distributed file takes effect, so match the applier.
 | key | type | meaning |
 |---|---|---|
 | `glp.mode` | string | `project`, `add`, `set`, or `basis`. **Fatal if unrecognised.** v5 files **must** carry it; for v1-v4, absence means `add`. |
-| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*); `5` when the file carries `glp.enabled`, `glp.gate*`, `target.*`, `basis.*` or `gate.*`, or uses `set`/`basis` (see *Parameterized strength*, *Basis composition* and *File-side gates*). |
+| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*); `5` when the file carries `glp.enabled`, `glp.gate*`, `target.*`, `basis.*` or `gate.*`, or uses `set`/`basis` (see *Parameterized strength*, *Basis composition* and *File-side gate*). |
 
 `glp.spec_version` is deliberately distinct from `general.version`:
 `general.version` says *which build of this vector*, `spec_version` says *which
@@ -198,8 +198,8 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.layer_biases` | string | Optional. Version 4. Comma-separated `L:b` (rank 1) or `L.j:b` (rank k) affine reference biases, subtracted from the read inner product before clamping. Missing layers default to `0.0`. Every value finite; every listed layer must exist; rank > 1 must cover all `0..k-1` for a listed layer. |
 | `glp.probe_sha256` | string | Optional, redundant when `content_sha256` already covers `probe.*` (see *Oblique projection*). Hex SHA-256 over the `probe.*` tensors in canonical order. |
 | `glp.enabled` | bool | Optional. Version 5. Default `true`. `false` applies nothing and must return output bit-identical to the unsteered model; the file is still validated. |
-| `glp.gate` | string | Optional. Version 5. `none` (default) or `linear`. File-side input-dependent gate, **only** with `glp.mode = add` or `project` (see *File-side gate*). **Fatal if unrecognised.** |
-| `glp.gate.activation` | string | Optional, `linear` only. `identity` (default), `sigmoid`, or `relu`. Under `glp.clamp = relu`, only `sigmoid` or `relu`; `identity` is fatal. Fatal with no `glp.gate`. |
+| `glp.gate` | string | Optional. Version 5. `none` (default) or `linear`. File-side input-dependent gate for `add`, `project`, `set` and `basis` (see *File-side gate*). For `set`/`basis` it scales the displacement with `g` clamped to `[0,1]`; not valid at a fold site. **Fatal if unrecognised.** |
+| `glp.gate.activation` | string | Optional, `linear` only. `identity` (default), `sigmoid`, or `relu`. Under `glp.clamp = relu` (`add`/`project`), only `sigmoid` or `relu`; `identity` is fatal. For `set`/`basis`, `g` is clamped to `[0,1]`. Fatal with no `glp.gate`. |
 
 `alpha` is a **separate parameter, never folded into the vector**. Projection is
 quadratic in the direction's norm — scaling `d` by `s` scales the removal by `s²`
@@ -489,7 +489,7 @@ range is worth reusing across sites even when the alpha is not.
 |---|---|---|
 | `set` | set one direction coordinate to a target | `target.pos`, `target.neg` |
 | `basis` | set k attribute coordinates | `basis.Q`, optional `basis.V`, `basis.target`, optional `basis.mix` |
-| `glp.gate=linear` | scale alpha from the token | `gate.w`, `gate.b` |
+| `glp.gate=linear` | scale alpha (add/project) or the displacement (set/basis) from the token | `gate.w`, `gate.b` |
 
 Common to `set` and `basis`:
 
@@ -498,8 +498,11 @@ Common to `set` and `basis`:
   `concat` are invalid.
 - `alpha_j` is a scalar for rank 1 and a length-k vector for rank k. If absent,
   use `glp.alpha_default`; values are in `[-1,1]`.
-- `glp.layer_biases`, `glp.clamp`, `probe.*` and `glp.gate` are invalid;
+- `glp.layer_biases`, `glp.clamp` and `probe.*` are invalid;
   `hc_fold_pre_engram` is invalid.
+- `glp.gate=linear` is allowed. For `set`/`basis` it scales the displacement,
+  not `alpha`; `g` is clamped to `[0,1]`, where `g=0` is a no-op and `g=1`
+  applies the full target.
 - A layer filter ignores all v5 tensors on inactive layers; if no layer remains,
   the file is a no-op.
 - All values are finite; NaN/Inf is fatal. Rank-k layers carry every
@@ -516,12 +519,17 @@ a negative anchor `b_j`, and the reader applies:
 
 ```
 t_j(alpha_j) = ((1 + alpha_j) / 2) a_j + ((1 - alpha_j) / 2) b_j
-h            <- h + sum_j (t_j(alpha_j) - h . u_j) u_j
+h            <- h + sum_j g_j (t_j(alpha_j) - h . u_j) u_j
 ```
 
+`g_j = 1` when no gate is present. With `glp.gate=linear`, `g_j` is the
+per-token, per-component gate clamped to `[0,1]`; `g=0` skips the update and
+`g=1` applies the full target.
+
 `alpha_j = -1` reaches `b_j`, `+1` reaches `a_j`, and `0` is the midpoint.
-`alpha_j` follows the common rule. On an exact orthonormal basis the operation
-is idempotent: a second application leaves the result unchanged.
+`alpha_j` follows the common rule. On an exact orthonormal basis, with
+`g=1`, the operation is idempotent: a second application leaves the result
+unchanged.
 
 Container: `target.pos.<N>` and `target.neg.<N>` are F32, shape `[1]`, the
 scalar projections along `direction.<N>`; for rank k, components use the v4
@@ -562,8 +570,12 @@ q      = Q^T h
 z      = V^{-1} q
 G      = Q^T Q
 z'_j   = (1 - m_j) z_j + m_j t_j(alpha_j)
-h'     = h + Q G^{-1} V (z' - z)
+h'     = h + Q G^{-1} V diag(g) (z' - z)
 ```
+
+`g_j = 1` when no gate is present. With `glp.gate=linear`, `g` is a length-k
+per-token vector clamped to `[0,1]`; `g_j=0` holds attribute j and `g_j=1`
+applies its full target.
 
 `V[i][j]` is the weight of attribute j in basis coordinate i (`q = V z`);
 column j is attribute j expressed in `Q`. `V` must be invertible with
@@ -574,9 +586,9 @@ column j is attribute j expressed in `Q`. `V` must be invertible with
 gives `G` near `I`, but a reader must not assume `G = I`. For exactly
 orthonormal `Q`, `G = I`, `r = h - Q q`, and the update reduces to
 `h' = r + Q V z'`. The Gram-aware form sets `Q^T h' = V z'` for tolerated `Q`
-error, so the transform is idempotent when every `m_j = 1`; `0 < m_j < 1` is a
-contraction and a second application changes the state; all-zero mix is the
-identity.
+error, so the transform is idempotent when every `m_j = 1` and every
+`g_j = 1`; `0 < m_j < 1` or `0 < g_j < 1` is a contraction and a second
+application changes the state; all-zero mix is the identity.
 
 Example: `h = [1, 2, 3]`, `Q = {e1, e2}`, `V = I`, targets `[3, -1]`,
 `alpha = [1, 1]`.
@@ -589,8 +601,8 @@ The basis construction follows
 
 ### File-side gate: linear (spec_version 5)
 
-`glp.gate=linear` scales `alpha` from the token. It applies only to `add` and
-`project`; `set`, `basis`, `hc_fold_pre_engram`, and unknown gate values are
+`glp.gate=linear` scales the intervention from the token. It applies to `add`,
+`project`, `set` and `basis`; `hc_fold_pre_engram` and unknown gate values are
 fatal. There is no `scope` and no `phase`; the gate is memoryless and applies in
 prefill and decode. `budget` is reserved.
 
@@ -598,25 +610,36 @@ prefill and decode. `budget` is reserved.
 convention. `gate.b.<N>[.j]` is a scalar F32, shape `[1]`.
 
 ```
-g       = activation(w_g . h + b)
-alpha_e = alpha * g
+g     = activation(w_g . h + b)
+g_eff = clamp(g, 0, 1)                  # set/basis only
 ```
 
-`activation` is `identity` (default), `sigmoid`, or `relu`; under
-`glp.clamp = relu`, only `sigmoid`/`relu` are valid and `alpha_e >= 0`. Rank-k
+For `add`/`project`, the gate scales alpha: `alpha_e = alpha * g`.
+
+For `set`, it scales the displacement:
+`h += g_eff * (t - h . u) * u`.
+
+For `basis`, it scales the displacement per attribute:
+`h' = h + Q G^{-1} V diag(g_eff) (z' - z)`.
+
+`g_eff = 0` is a no-op and `g_eff = 1` applies the full target. `activation`
+is `identity` (default), `sigmoid`, or `relu`; under `glp.clamp = relu`
+(`add`/`project`), only `sigmoid`/`relu` are valid and `alpha_e >= 0`. Rank-k
 gates are per component. See CLAS
 ([arXiv:2604.24693](https://arxiv.org/abs/2604.24693)) and contextual gates
 ([arXiv:2610.24906](https://arxiv.org/abs/2610.24906)).
 
-Example: `alpha=0.5`; a token with `g=1` gets `0.5`, a token with `g=0.1` gets
-`0.05`. `g=0` is a no-op.
+Example: `add`/`project` with `alpha=0.5`; a token with `g=1` gets `0.5`, a
+token with `g=0.1` gets `0.05`. `set` target `3`, current coordinate `1`,
+`g_eff=0.5` gives coordinate `2`.
 
-At each dimension, read/probe first, clamp second, gate third, write last. File
-gates are content gates, not authorization: a reader that implements runtime
-gating evaluates runtime eligibility first and must not use a file gate to
-bypass it. `glp.enabled = false` is a file-wide no-op. `glp.gate.activation`
-with `glp.gate = none` is fatal; `gate.hard` and posterior tensors
-(`gate.mask`, `gate.mu_*`, `gate.sigma_*`) are fatal.
+For `add`/`project`, read/probe first, clamp second, gate third, write last.
+For `set`/`basis`, read first, gate second, write last. File gates are content
+gates, not authorization: a reader that implements runtime gating evaluates
+runtime eligibility first and must not use a file gate to bypass it.
+`glp.enabled = false` is a file-wide no-op. `glp.gate.activation` with
+`glp.gate = none` is fatal; `gate.hard` and posterior tensors (`gate.mask`,
+`gate.mu_*`, `gate.sigma_*`) are fatal.
 
 Posterior/per-dimension gates, `gate.hard`, `gate.scope`, `gate.phase`,
 `budget`/trajectory gates, logits sites, rotation, SAE/provider modes, per-head
@@ -819,26 +842,31 @@ A conforming reader **must**:
     *Provenance* / *Informational keys* are exempt.
 19. For `set`: require v5, mean-stream width, unit or orthonormal directions,
     finite scalar F32 `target.pos`/`target.neg` anchors, `alpha_j` in `[-1,1]`,
-    no `glp.clamp`, `probe.*`, `glp.layer_biases`, or `glp.gate`, and
-    `glp.stream_convention` absent or `mean`. Normalize accepted directions and
-    use the Gram form for rank-k, so the coordinate set is idempotent within
-    the v4 tolerance. `hc_fold_pre_engram` is invalid. `alpha = 0` is the
-    midpoint; `glp.enabled = false` is the no-op.
+    no `glp.clamp`, `probe.*`, or `glp.layer_biases`, and
+    `glp.stream_convention` absent or `mean`. If `glp.gate` is present, require
+    `linear` and clamp `g` to `[0,1]`; `g` scales the displacement. Normalize
+    accepted directions and use the Gram form for rank-k, so the coordinate
+    set is idempotent within the v4 tolerance. `hc_fold_pre_engram` is invalid.
+    `alpha = 0` is the midpoint; `glp.enabled = false` is the no-op.
 20. For `basis`: require v5, mean-stream width, orthonormal `basis.Q`, optional
     finite `V` with `cond_inf <= 1e4`, finite k-vector targets, finite `mix` in
-    `[0,1]`, `alpha_j` in `[-1,1]`, no clamp/probe/bias/gate,
-    `glp.stream_convention` absent or
-    `mean`, and no fold site. `basis.V`, `basis.mix` and `basis.target` must
-    belong to a layer with `basis.Q`. Apply the Gram update
-    `h += Q G^{-1} V (z' - z)` with `G = Q^T Q`; do not assume `G = I`.
-    `basis` is idempotent only when every `mix = 1`.
-21. For `glp.gate = linear`: require v5 and `mode = add|project`; reject it
-    with `set`/`basis` or a fold site. Require `gate.w` with the direction's
-    width and scalar `gate.b` (shape `[1]`) for every direction; reject
-    `gate.hard`, posterior tensors (`gate.mask`, `gate.mu_*`, `gate.sigma_*`),
-    `gate.scope`, `gate.phase`, `budget`, and tensors of the wrong type. Under
-    `glp.clamp = relu` only `sigmoid`/`relu`. Apply read, clamp, gate, write; a
-    file gate must not bypass runtime gating.
+    `[0,1]`, `alpha_j` in `[-1,1]`, no clamp/probe/bias,
+    `glp.stream_convention` absent or `mean`, and no fold site. If `glp.gate`
+    is present, require `linear` and clamp each `g_j` to `[0,1]`; `g_j` scales
+    the displacement of attribute j. `basis.V`, `basis.mix` and
+    `basis.target` must belong to a layer with `basis.Q`. Apply the Gram update
+    `h += Q G^{-1} V diag(g) (z' - z)` with `G = Q^T Q`; do not assume
+    `G = I`. `basis` is idempotent only when every `mix = 1` and every
+    `g_j = 1`.
+21. For `glp.gate = linear`: require v5 and `mode = add|project|set|basis`;
+    reject a fold site. Require `gate.w` with the direction's width and scalar
+    `gate.b` (shape `[1]`) for every direction. For `set`/`basis`, clamp `g` to
+    `[0,1]` and scale the displacement; for `add`/`project`, scale alpha.
+    Reject `gate.hard`, posterior tensors (`gate.mask`, `gate.mu_*`,
+    `gate.sigma_*`), `gate.scope`, `gate.phase`, `budget`, and tensors of the
+    wrong type. Under `glp.clamp = relu` (`add`/`project`) only
+    `sigmoid`/`relu`. Apply read, clamp (if any), gate, write; a file gate must
+    not bypass runtime gating.
 22. Enforce v5 naming and orphans: `target`, `gate` and `probe` use the v4
     `[.j]` suffix for j >= 1; `basis.Q` requires an explicit `.j`;
     `basis.V`, `basis.mix` and `basis.target` carry no `.j`. Every probe,
@@ -1169,6 +1197,45 @@ producer-gated: expressible for `residual_stream_post_layer` since issue #11,
 but never emitted by default. Producers that opt in must have a validated
 direction at layer 0; per-layer fitting there is where the noise lives (the
 layer-0 fit fails the shuffled-label null).
+
+## Producer calibration
+
+A v5 file is a set of claims. Calibrate it before publishing; conformance is
+not calibration.
+
+Collect:
+
+- target positive and negative examples for the behaviour, disjoint from the
+  evaluation set;
+- benign prompts, including over-refusal cases;
+- capability tasks: tool calling, coding, math, style;
+- labelled token states if `glp.gate` is used.
+
+Fit:
+
+- `direction.*`: mean difference or logistic probe on held-out layers;
+  normalize, then orthonormalize `basis.Q`;
+- `target.pos` / `target.neg`: mean projection on the positive and negative
+  cohorts; choose anchors so `alpha` maps to the intended level;
+- `basis.V` / `basis.mix`: regression or correlation between attributes;
+  `mix=0` for held attributes; verify `cond_inf <= 1e4`;
+- `glp.gate`: logistic or linear `gate.w` / `gate.b` on labelled states;
+  `gate.b` is scalar; record the activation and threshold;
+- layer filter: per-layer ablation; keep only layers that pay.
+
+`set` and `basis` have no `dir_scales` or `layer_scales`. Per-layer strength is
+per-layer anchors, or a separate file per layer range.
+
+Evaluate:
+
+- refusal suite and over-refusal on benign prompts, separately;
+- capability, tool calling, and finish reason at the chosen dose;
+- gate coverage, false positives, and tool-output bypass;
+- no-steer, v4 `project`, and v5 `set`/`basis` on the same prompts.
+
+Fit on the training split and report on the held-out split. If any check fails,
+do not publish the file; set `glp.enabled=false` or lower `alpha`. See
+*Calibrating the dose* for the alpha ladder.
 
 ## Calibrating the dose
 
