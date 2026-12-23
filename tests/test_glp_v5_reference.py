@@ -559,5 +559,56 @@ class ThirdReviewGaps(unittest.TestCase):
                              ["direction.1"])
 
 
+class CodexFindings(unittest.TestCase):
+    def assertVecAlmostEqual(self, x, y, places=12):
+        self.assertEqual(len(x), len(y))
+        for a, b in zip(x, y):
+            self.assertAlmostEqual(a, b, places=places)
+
+    def test_set_normalizes_accepted_direction(self):
+        u = [1.0004, 0.0, 0.0]
+        h = [0.3, -0.7, 1.1]
+        a, b, alpha = 1.0, -1.0, 0.3
+        t = ((1.0 + alpha) / 2.0) * a + ((1.0 - alpha) / 2.0) * b
+        h1 = ref.set_coordinate(h, u, a, b, alpha)
+        self.assertAlmostEqual(ref.dot(h1, ref.unit(u)), t, places=12)
+        h2 = ref.set_coordinate(h1, u, a, b, alpha)
+        self.assertVecAlmostEqual(h1, h2)
+
+    def test_set_rank_normalizes_accepted_directions(self):
+        us = [[1.0004, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        h = [0.3, -0.7, 1.1]
+        out = ref.set_rank(h, us, [1.0, 2.0], [-1.0, -2.0], [0.3, -0.4])
+        out2 = ref.set_rank(out, us, [1.0, 2.0], [-1.0, -2.0], [0.3, -0.4])
+        self.assertVecAlmostEqual(out, out2)
+
+    def test_basis_accepts_scaled_v(self):
+        Q = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        V = [[1e-20, 0.0], [0.0, 1e-20]]
+        h = [0.5, -0.7, 0.2]
+        # A scaled identity has cond_inf = 1 and must not be rejected as
+        # singular. mix=0 is the identity for any invertible V.
+        y = ref.basis_apply(h, Q, V, [1.0, 2.0], [-1.0, -2.0],
+                            [0.3, -0.4], mix=[0.0, 0.0])
+        self.assertVecAlmostEqual(y, h)
+
+    def test_probe_coverage_must_match_directions(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "project"},
+                         ["direction.1", "direction.2", "probe.1"])
+        ref.validate({"glp.spec_version": "5", "glp.mode": "project"},
+                     ["direction.1", "direction.2", "probe.1", "probe.2"])
+
+    def test_probe_coverage_must_match_components(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+                          "glp.rank": "2", "glp.orthonormal": "true"},
+                         ["direction.1", "direction.1.1", "probe.1"])
+        ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+                      "glp.rank": "2", "glp.orthonormal": "true"},
+                     ["direction.1", "direction.1.1",
+                      "probe.1", "probe.1.1"])
+
+
 if __name__ == "__main__":
     unittest.main()

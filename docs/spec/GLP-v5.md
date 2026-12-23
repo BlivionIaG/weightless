@@ -71,7 +71,9 @@ either a model at inference or a cache-state contract; they are deferred
   explicit `.0` components.
 - `clamp` is defined for `project` only. `probe.*` and `glp.layer_biases` are
   defined for `project` only. A v5 file that combines them with `add`, `set`,
-  or `basis` **MUST** be rejected.
+  or `basis` **MUST** be rejected. If any `probe.*` is present, the file
+  **MUST** carry exactly one probe for every direction `(layer, component)`;
+  partial probe coverage is fatal (the v4 parity rule).
 - `set` and `basis` admit `stream_convention` absent or `mean` only. For
   `mean` on `S > 1` copies, the transform is computed on the mean over copies
   and the resulting delta is added to every copy. `single`, `per_stream`, and
@@ -112,7 +114,12 @@ h        = h + sum_j (t_j(alpha_j) - h·u_j) * u_j
 
 The sum is simultaneous: every `h·u_j` is read from the same input `h`. For
 an orthonormal basis this equals sequential application; for a non-orthonormal
-basis it does not, and the file is invalid.
+basis it does not, and the file is invalid. A reader **MUST** normalize an
+accepted direction to unit length before applying it. For an accepted
+near-orthonormal basis, use the Gram form: `G = UᵀU`, solve
+`G c = t - Uᵀh`, and set `h = h + Uc`. This equals the sum for exact
+orthonormal `U` and keeps the coordinate set idempotent within the v4
+tolerance.
 
 `set` is idempotent: applying it twice with the same alpha yields the same
 hidden state (within F32 rounding).
@@ -164,8 +171,10 @@ h'    = r + sum_j (V z')_j * Q_j
 sets it to the anchor target. `V = I` and all `m_j = 1` reduces to `set` with
 `Q = direction.*`.
 
-`basis` is idempotent when every `m_j = 1`. With `m_j < 1` it is a contraction
-toward the target and is not idempotent.
+`basis` is idempotent when every `m_j = 1`. With `0 < m_j < 1` it is a
+contraction toward the target and a second application changes the state.
+With `m_j = 0` the attribute is preserved; an all-zero mix is the identity and
+is idempotent.
 
 ### 3.3 Constraints
 

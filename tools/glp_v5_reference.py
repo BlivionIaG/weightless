@@ -97,9 +97,11 @@ def solve(a: Mat, b: Vec) -> List[float]:
             any(not math.isfinite(x) for x in b):
         raise GlpV5Error("non-finite matrix or vector")
     m = [list(row) + [b[i]] for i, row in enumerate(a)]
+    scale = max((abs(x) for row in a for x in row), default=0.0)
+    tol = 1e-12 * scale
     for col in range(n):
         pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
-        if not (abs(m[pivot][col]) > 1e-12):
+        if not (abs(m[pivot][col]) > tol):
             raise GlpV5Error("singular matrix")
         m[col], m[pivot] = m[pivot], m[col]
         pv = m[col][col]
@@ -143,6 +145,7 @@ def set_coordinate(h: Vec, u: Vec, a: float, b: float,
         raise GlpV5Error("non-finite anchor or alpha")
     if not -1.0 <= alpha <= 1.0:
         raise GlpV5Error("alpha outside [-1, 1]")
+    u = unit(u)
     _check_len(h, u)
     t = ((1.0 + alpha) / 2.0) * a + ((1.0 - alpha) / 2.0) * b
     return add_scaled(t - dot(h, u), h, u)
@@ -159,13 +162,18 @@ def set_rank(h: Vec, us: Sequence[Vec], a: Sequence[float],
         raise GlpV5Error("non-finite anchor or alpha")
     if any(not -1.0 <= al <= 1.0 for al in alphas):
         raise GlpV5Error("alpha outside [-1, 1]")
+    us = [unit(u) for u in us]
     _check_len(h, us[0])
     if any(not math.isfinite(x) for x in h):
         raise GlpV5Error("non-finite hidden state")
+    q = [dot(h, u) for u in us]
+    t = [((1.0 + al) / 2.0) * aj + ((1.0 - al) / 2.0) * bj
+         for aj, bj, al in zip(a, b, alphas)]
+    gram = [[dot(ui, uj) for uj in us] for ui in us]
+    delta = solve(gram, [tj - qj for tj, qj in zip(t, q)])
     out = list(h)
-    for u, aj, bj, al in zip(us, a, b, alphas):
-        t = ((1.0 + al) / 2.0) * aj + ((1.0 - al) / 2.0) * bj
-        out = add_scaled(t - dot(h, u), out, u)
+    for di, u in zip(delta, us):
+        out = add_scaled(di, out, u)
     return out
 
 
@@ -588,6 +596,7 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
         raise GlpV5Error("basis tensors outside mode=basis")
 
     directions = set(_direction_layers(tensors))
+    probes = set()
     basis_layers = set(layers) if mode == "basis" else set()
     by_layer = {}
     for layer, direction in directions:
@@ -610,8 +619,10 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
                 raise GlpV5Error("explicit direction component .0: %s" % name)
             if len(ints) >= 2 and ints[1] >= rank:
                 raise GlpV5Error("direction index >= rank: %s" % name)
-        if name.startswith("probe.") and (layer, index) not in directions:
-            raise GlpV5Error("probe without direction: %s" % name)
+        if name.startswith("probe."):
+            probes.add((layer, index))
+            if (layer, index) not in directions:
+                raise GlpV5Error("probe without direction: %s" % name)
         if name.startswith("target.") and (layer, index) not in directions:
             raise GlpV5Error("target without direction: %s" % name)
         if name.startswith("gate.") and (layer, index) not in directions:
@@ -632,7 +643,10 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
                 raise GlpV5Error("posterior gate tensor under linear: %s" % name)
             if gate == "posterior" and name.startswith(("gate.w.", "gate.b.")):
                 raise GlpV5Error("linear gate tensor under posterior: %s" % name)
-
+ 
+    if probes and probes != directions:
+        raise GlpV5Error("probe coverage does not match directions")
+ 
     if meta.get("glp.clamp") == "relu":
         if not _scales_ok(meta):
             raise GlpV5Error("relu requires non-negative scales")
