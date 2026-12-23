@@ -525,8 +525,9 @@ is idempotent: a second application leaves the result unchanged.
 
 Container: `target.pos.<N>` and `target.neg.<N>` are F32, shape `[1]`, the
 scalar projections along `direction.<N>`; for rank k, components use the v4
-`.<j>` suffix (`target.pos.<N>.<j>`, j = 1..k-1). Directions keep the v4 names,
-unit norm, and `glp.orthonormal=true` for rank > 1.
+`.<j>` suffix (`target.pos.<N>.<j>`, j = 1..k-1). Both anchors are finite;
+NaN/Inf is fatal. Directions keep the v4 names, unit norm, and
+`glp.orthonormal=true` for rank > 1.
 
 A reader normalizes an accepted direction before applying it. For an accepted
 near-orthonormal rank-k basis, solve `G c = t - U^T h` with `G = U^T U` and set
@@ -553,7 +554,8 @@ Container: `basis.Q.<N>.<j>` (F32, width, j = 0..k-1, orthonormal),
 `basis.V.<N>` (optional F32 k×k, row-major, default `I`),
 `basis.target.pos.<N>` / `basis.target.neg.<N>` (F32, k, attribute
 coordinates), `basis.mix.<N>` (optional F32, k, default all `1`). `glp.rank`
-is k; `glp.orthonormal=true`.
+is k; `glp.orthonormal=true`. Targets, `V`, `mix` and `Q` are finite; NaN/Inf
+is fatal.
 
 ```
 q      = Q^T h
@@ -592,8 +594,8 @@ The basis construction follows
 fatal. There is no `scope` and no `phase`; the gate is memoryless and applies in
 prefill and decode. `budget` is reserved.
 
-`gate.w.<N>[.j]` and `gate.b.<N>[.j]` use the same width as the direction under
-the file's convention.
+`gate.w.<N>[.j]` has the same width as the direction under the file's
+convention. `gate.b.<N>[.j]` is a scalar F32, shape `[1]`.
 
 ```
 g       = activation(w_g . h + b)
@@ -816,25 +818,27 @@ A conforming reader **must**:
     `mode = set|basis` when `glp.spec_version < 5`. The informational keys in
     *Provenance* / *Informational keys* are exempt.
 19. For `set`: require v5, mean-stream width, unit or orthonormal directions,
-    scalar F32 `target.pos`/`target.neg` anchors, `alpha_j` in `[-1,1]`, no
-    `glp.clamp`, `probe.*`, `glp.layer_biases`, or `glp.gate`, and
+    finite scalar F32 `target.pos`/`target.neg` anchors, `alpha_j` in `[-1,1]`,
+    no `glp.clamp`, `probe.*`, `glp.layer_biases`, or `glp.gate`, and
     `glp.stream_convention` absent or `mean`. Normalize accepted directions and
     use the Gram form for rank-k, so the coordinate set is idempotent within
     the v4 tolerance. `hc_fold_pre_engram` is invalid. `alpha = 0` is the
     midpoint; `glp.enabled = false` is the no-op.
 20. For `basis`: require v5, mean-stream width, orthonormal `basis.Q`, optional
-    `V` with `cond_inf <= 1e4`, k-vector targets, `mix` in `[0,1]`, `alpha_j`
-    in `[-1,1]`, no clamp/probe/bias/gate, `glp.stream_convention` absent or
+    finite `V` with `cond_inf <= 1e4`, finite k-vector targets, finite `mix` in
+    `[0,1]`, `alpha_j` in `[-1,1]`, no clamp/probe/bias/gate,
+    `glp.stream_convention` absent or
     `mean`, and no fold site. `basis.V`, `basis.mix` and `basis.target` must
     belong to a layer with `basis.Q`. Apply the Gram update
     `h += Q G^{-1} V (z' - z)` with `G = Q^T Q`; do not assume `G = I`.
     `basis` is idempotent only when every `mix = 1`.
 21. For `glp.gate = linear`: require v5 and `mode = add|project`; reject it
-    with `set`/`basis` or a fold site. Require `gate.w`/`gate.b` for every
-    direction; reject `gate.hard`, posterior tensors (`gate.mask`, `gate.mu_*`,
-    `gate.sigma_*`), `gate.scope`, `gate.phase`, `budget`, and tensors of the
-    wrong type. Under `glp.clamp = relu` only `sigmoid`/`relu`. Apply read,
-    clamp, gate, write; a file gate must not bypass runtime gating.
+    with `set`/`basis` or a fold site. Require `gate.w` with the direction's
+    width and scalar `gate.b` (shape `[1]`) for every direction; reject
+    `gate.hard`, posterior tensors (`gate.mask`, `gate.mu_*`, `gate.sigma_*`),
+    `gate.scope`, `gate.phase`, `budget`, and tensors of the wrong type. Under
+    `glp.clamp = relu` only `sigmoid`/`relu`. Apply read, clamp, gate, write; a
+    file gate must not bypass runtime gating.
 22. Enforce v5 naming and orphans: `target`, `gate` and `probe` use the v4
     `[.j]` suffix for j >= 1; `basis.Q` requires an explicit `.j`;
     `basis.V`, `basis.mix` and `basis.target` carry no `.j`. Every probe,
