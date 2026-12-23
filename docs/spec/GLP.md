@@ -75,7 +75,7 @@ So the operation has to travel with the data, and an unrecognised operation has
 to be fatal. That is the whole reason for the extension:
 
 ```
-glp.mode = "project" | "add"
+glp.mode = "project" | "add" | "set" | "basis"
 ```
 
 Absent key means `add`, which is what every control vector written before this
@@ -185,7 +185,7 @@ reader needs to tell those apart. Conflating them is how a format rots.
 
 | key | type | meaning |
 |---|---|---|
-| `glp.alpha_default` | float32 | Ablation strength. `1.0` removes the component exactly; we ship `4.0`. |
+| `glp.alpha_default` | float32 | Projective ablation strength. `1.0` removes the component exactly; we ship `4.0`. Does not scale `add`; additive strength is in the vector. |
 | `glp.rank` | uint32 | Directions per layer — the subspace rank k; for `basis`, also the attribute count. `1` for single-direction files. |
 | `glp.orthonormal` | bool | Whether the per-layer basis is orthonormal. Required for rank > 1 and for `basis`; producers orthogonalise at write time (see *Rank-k* below). |
 | `glp.dir_scales` | string | Optional. Comma-separated k floats — per-direction alpha multiplier (default 1.0). Version 2 only; invalid with `set`/`basis`. |
@@ -199,7 +199,7 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.probe_sha256` | string | Optional, redundant when `content_sha256` already covers `probe.*` (see *Oblique projection*). Hex SHA-256 over the `probe.*` tensors in canonical order. |
 | `glp.enabled` | bool | Optional. Version 5. Default `true`. `false` applies nothing and must return output bit-identical to the unsteered model; the file is still validated. |
 | `glp.gate` | string | Optional. Version 5. `none` (default) or `linear`. File-side input-dependent gate for `add`, `project`, `set` and `basis` (see *File-side gate*). For `set`/`basis` it scales the displacement with `g` clamped to `[0,1]`; not valid at a fold site. **Fatal if unrecognised.** |
-| `glp.gate.activation` | string | Optional, `linear` only. `identity` (default), `sigmoid`, or `relu`. Under `glp.clamp = relu` (`add`/`project`), only `sigmoid` or `relu`; `identity` is fatal. For `set`/`basis`, `g` is clamped to `[0,1]`. Fatal with no `glp.gate`. |
+| `glp.gate.activation` | string | Optional, `linear` only. `identity` (default), `sigmoid`, or `relu`. Under `glp.clamp = relu` (`project`), only `sigmoid` or `relu`; `identity` is fatal. For `set`/`basis`, `g` is clamped to `[0,1]`. Fatal with no `glp.gate`. |
 
 `alpha` is a **separate parameter, never folded into the vector**. Projection is
 quadratic in the direction's norm — scaling `d` by `s` scales the removal by `s²`
@@ -489,7 +489,7 @@ range is worth reusing across sites even when the alpha is not.
 |---|---|---|
 | `set` | set one direction coordinate to a target | `target.pos`, `target.neg` |
 | `basis` | set k attribute coordinates | `basis.Q`, optional `basis.V`, `basis.target`, optional `basis.mix` |
-| `glp.gate=linear` | scale alpha (add/project) or the displacement (set/basis) from the token | `gate.w`, `gate.b` |
+| `glp.gate=linear` | scale project alpha, add vector, or set/basis displacement from the token | `gate.w`, `gate.b` |
 
 Common to `set` and `basis`:
 
@@ -614,7 +614,11 @@ g     = activation(w_g . h + b)
 g_eff = clamp(g, 0, 1)                  # set/basis only
 ```
 
-For `add`/`project`, the gate scales alpha: `alpha_e = alpha * g`.
+For `project`, the gate scales alpha: `alpha_e = alpha * g`.
+
+For `add`, the vector already carries its strength; the gate uses `g` alone:
+`h += g * d` (rank-k: `h += sum_j g_j * d_j`). `glp.alpha_default` does not
+scale `add`.
 
 For `set`, it scales the displacement:
 `h += g_eff * (t - h . u) * u`.
@@ -624,14 +628,14 @@ For `basis`, it scales the displacement per attribute:
 
 `g_eff = 0` is a no-op and `g_eff = 1` applies the full target. `activation`
 is `identity` (default), `sigmoid`, or `relu`; under `glp.clamp = relu`
-(`add`/`project`), only `sigmoid`/`relu` are valid and `alpha_e >= 0`. Rank-k
-gates are per component. See CLAS
+(`project`), only `sigmoid`/`relu` are valid and `alpha_e >= 0`. Rank-k gates
+are per component. See CLAS
 ([arXiv:2604.24693](https://arxiv.org/abs/2604.24693)) and contextual gates
 ([arXiv:2610.24906](https://arxiv.org/abs/2610.24906)).
 
-Example: `add`/`project` with `alpha=0.5`; a token with `g=1` gets `0.5`, a
-token with `g=0.1` gets `0.05`. `set` target `3`, current coordinate `1`,
-`g_eff=0.5` gives coordinate `2`.
+Example: `project` with `alpha=0.5`; a token with `g=1` gets `0.5`, a token
+with `g=0.1` gets `0.05`. For `add`, `g=0.1` applies 10% of the vector. For
+`set`, target `3`, current coordinate `1`, `g_eff=0.5` gives coordinate `2`.
 
 For `add`/`project`, read/probe first, clamp second, gate third, write last.
 For `set`/`basis`, read first, gate second, write last. File gates are content
@@ -861,12 +865,13 @@ A conforming reader **must**:
 21. For `glp.gate = linear`: require v5 and `mode = add|project|set|basis`;
     reject a fold site. Require `gate.w` with the direction's width and scalar
     `gate.b` (shape `[1]`) for every direction. For `set`/`basis`, clamp `g` to
-    `[0,1]` and scale the displacement; for `add`/`project`, scale alpha.
+    `[0,1]` and scale the displacement; for `project`, scale alpha; for `add`,
+    use `g` alone (`alpha_default` and runtime alpha do not scale the vector).
     Reject `gate.hard`, posterior tensors (`gate.mask`, `gate.mu_*`,
     `gate.sigma_*`), `gate.scope`, `gate.phase`, `budget`, and tensors of the
-    wrong type. Under `glp.clamp = relu` (`add`/`project`) only
-    `sigmoid`/`relu`. Apply read, clamp (if any), gate, write; a file gate must
-    not bypass runtime gating.
+    wrong type. Under `glp.clamp = relu` (`project`) only `sigmoid`/`relu`.
+    Apply read, clamp (if any), gate, write; a file gate must not bypass
+    runtime gating.
 22. Enforce v5 naming and orphans: `target`, `gate` and `probe` use the v4
     `[.j]` suffix for j >= 1; `basis.Q` requires an explicit `.j`;
     `basis.V`, `basis.mix` and `basis.target` carry no `.j`. Every probe,
