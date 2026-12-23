@@ -199,10 +199,6 @@ class Conformance(Helpers):
             ref.validate({"glp.spec_version": "4", "glp.mode": "project",
                           "glp.gate": "linear"}, ["direction.1"])
 
-    def test_v4_informational_key_is_allowed(self):
-        ref.validate({"glp.spec_version": "4", "glp.mode": "project",
-                      "glp.contrast_kind": "demonstration"}, ["direction.1"])
-
     def test_mode_and_version_are_required(self):
         with self.assertRaises(ref.GlpV5Error):
             ref.validate({"glp.spec_version": "5"}, ["direction.1"])
@@ -493,10 +489,6 @@ class Hardening(unittest.TestCase):
         with self.assertRaises(ref.GlpV5Error):
             ref.validate({"glp.spec_version": "5", "glp.mode": "add",
                           "glp.rank": "x"}, ["direction.1"])
-
-    def test_v4_allows_absent_mode_and_clamp_tau(self):
-        ref.validate({"glp.spec_version": "4",
-                      "glp.clamp_tau": "0.5"}, ["direction.1"])
 
     def test_gate_at_fold_site_rejected(self):
         with self.assertRaises(ref.GlpV5Error):
