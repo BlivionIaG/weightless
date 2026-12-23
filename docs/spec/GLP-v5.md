@@ -54,6 +54,10 @@ either a model at inference or a cache-state contract; they are deferred
   change apply behavior and readers **MUST** ignore unknown ones.
 - `glp.rank` **MUST** be `>= 1`. For `rank > 1`, `glp.orthonormal` **MUST** be
   `true` and the directions **MUST** be unit-norm and mutually orthogonal.
+  Every layer **MUST** carry components `j = 0..k-1`; a missing component is
+  fatal.
+- All tensor values, anchors, scales, and gate parameters **MUST** be finite.
+  `NaN` or `Inf` is fatal, including on masked posterior dimensions.
 - `glp.enabled` is a bool, default `true`. When `false`, the reader **MUST NOT**
   apply the file; the output is bit-identical to the unsteered model. The file
   is still validated. `enabled` is the no-op control for `set` and `basis`.
@@ -62,7 +66,9 @@ either a model at inference or a cache-state contract; they are deferred
   midpoint of the anchors, not off; use `glp.enabled = false` for off.
 - Layer `0` is expressible only for `hook_point = residual_stream_post_layer`
   (the v4 rule). v5 tensors at layer 0 are invalid elsewhere. Producers
-  **SHOULD NOT** emit layer 0.
+  **SHOULD NOT** emit layer 0. The layer number is not a component suffix:
+  `target.pos.0`, `gate.w.0`, and `basis.Q.0.0` are layer-0 names, not
+  explicit `.0` components.
 - `clamp` is defined for `project` only. `probe.*` and `glp.layer_biases` are
   defined for `project` only. A v5 file that combines them with `add`, `set`,
   or `basis` **MUST** be rejected.
@@ -238,8 +244,8 @@ h_d  = h_d + alpha * g_d * u_d          (mode = add only)
 ```
 
 `mask_d` **MUST** be `0` or `1`. `sigma_trigger_d` and `sigma_base_d` **MUST**
-be `> 0` for every dimension, including masked ones. For rank-k, sum the
-per-direction terms at each dimension.
+be finite and `> 0` for every dimension, including masked ones. For rank-k,
+sum the per-direction terms at each dimension.
 
 The posterior gate is defined for `mode = add` only. `project`, `set`, and
 `basis` with a posterior gate **MUST** be rejected: a masked projection is not
@@ -295,6 +301,9 @@ v4 behavior until a v4.1 revision.
    `layer_scales` entry **MUST** be `>= 0`. A negative multiplier inverts the
    half-space; a zero multiplier is a no-op. A reader **MUST** reject the file
    otherwise. A linear gate under `relu` **MUST** use `sigmoid` or `relu`.
+   Scale strings are parsed as finite decimals in every v5 file; malformed,
+   non-finite, or colon-less `layer_scales` entries are fatal even when
+   `clamp` is absent.
 2. **Margin on the read probe.** Under oblique projection the half-space is
    decided by `w`, so `glp.orientation_margin` **MUST** be
    `E[w·h_pos] - E[w·h_neg]`, not `E[d̂·h_pos] - E[d̂·h_neg]`.
@@ -326,7 +335,8 @@ Within a group, sort by:
   index and sort with `j = -1` (before `Q`).
 
 Payloads are raw little-endian F32 bytes. Only present tensors are hashed. A
-v5 file with no v5 tensors hashes exactly as it did under v4.
+v5 file with no v5 tensors hashes exactly as it did under v4. A tensor name
+that is not one of the forms in this section is fatal.
 
 An orphan tensor is fatal: `target.*` without `set`, `basis.*` without
 `basis`, `gate.*` without `glp.gate`, or `probe.*`/`glp.layer_biases` outside

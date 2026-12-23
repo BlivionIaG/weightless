@@ -8,6 +8,7 @@ Only the Python standard library is used.
 """
 import hashlib
 import math
+import re
 import struct
 from typing import Dict, Iterable, List, Optional, Sequence
 
@@ -17,6 +18,19 @@ Mat = Sequence[Sequence[float]]
 
 class GlpV5Error(ValueError):
     """A file, tensor, or runtime value violates the v5 contract."""
+
+
+_TENSOR_PATTERNS = (
+    r"^direction\.[0-9]+(?:\.[0-9]+)?$",
+    r"^probe\.[0-9]+(?:\.[0-9]+)?$",
+    r"^target\.(?:pos|neg)\.[0-9]+(?:\.[0-9]+)?$",
+    r"^basis\.Q\.[0-9]+\.[0-9]+$",
+    r"^basis\.V\.[0-9]+$",
+    r"^basis\.mix\.[0-9]+$",
+    r"^basis\.target\.(?:pos|neg)\.[0-9]+$",
+    r"^gate\.(?:w|b|mask|mu_trigger|mu_base|sigma_trigger|sigma_base)"
+    r"\.[0-9]+(?:\.[0-9]+)?$",
+)
 
 
 def _check_len(a: Vec, b: Vec) -> None:
@@ -121,6 +135,8 @@ def condition_inf(a: Mat) -> float:
 def set_coordinate(h: Vec, u: Vec, a: float, b: float,
                    alpha: float) -> List[float]:
     """Set the coordinate h·u to the anchor map t(alpha)."""
+    if any(not math.isfinite(x) for x in list(h) + list(u)):
+        raise GlpV5Error("non-finite hidden state or direction")
     if not is_orthonormal([u]):
         raise GlpV5Error("set direction is not unit norm")
     if not all(math.isfinite(x) for x in (a, b, alpha)):
@@ -144,6 +160,8 @@ def set_rank(h: Vec, us: Sequence[Vec], a: Sequence[float],
     if any(not -1.0 <= al <= 1.0 for al in alphas):
         raise GlpV5Error("alpha outside [-1, 1]")
     _check_len(h, us[0])
+    if any(not math.isfinite(x) for x in h):
+        raise GlpV5Error("non-finite hidden state")
     out = list(h)
     for u, aj, bj, al in zip(us, a, b, alphas):
         t = ((1.0 + al) / 2.0) * aj + ((1.0 - al) / 2.0) * bj
@@ -241,6 +259,8 @@ def gate_posterior(h: Vec, mask: Vec, mu_trigger: Vec, mu_base: Vec,
     out = []
     for hd, m, mt, mb, st, sb in zip(h, mask, mu_trigger, mu_base,
                                      sigma_trigger, sigma_base):
+        if not all(math.isfinite(x) for x in (hd, mt, mb, st, sb)):
+            raise GlpV5Error("non-finite posterior gate input")
         if m not in (0.0, 1.0):
             raise GlpV5Error("mask must be 0 or 1")
         if not (st > 0.0) or not (sb > 0.0):
@@ -361,7 +381,22 @@ def _finite(value, label: str) -> float:
     return number
 
 
+def _scales_syntax(meta: Dict[str, str]) -> None:
+    for item in meta.get("glp.dir_scales", "").split(","):
+        item = item.strip()
+        if item:
+            _finite(item, "dir_scales")
+    for item in meta.get("glp.layer_scales", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise GlpV5Error("layer_scales entry has no ':'")
+        _finite(item.split(":", 1)[1], "layer_scales")
+
+
 def _scales_ok(meta: Dict[str, str]) -> bool:
+    _scales_syntax(meta)
     for item in meta.get("glp.dir_scales", "").split(","):
         item = item.strip()
         if item and _finite(item, "dir_scales") < 0.0:
@@ -381,6 +416,9 @@ def _scales_ok(meta: Dict[str, str]) -> bool:
 def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
     """Mechanical v5 checks. Values and shapes are checked by the reader."""
     tensors = list(tensors)
+    for name in tensors:
+        if not any(re.fullmatch(pattern, name) for pattern in _TENSOR_PATTERNS):
+            raise GlpV5Error("malformed tensor name %s" % name)
     if "glp.spec_version" not in meta:
         raise GlpV5Error("glp.spec_version is required")
     try:
@@ -428,6 +466,7 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
 
     if meta.get("glp.clamp") not in (None, "none", "relu"):
         raise GlpV5Error("unknown clamp %r" % meta.get("glp.clamp"))
+    _scales_syntax(meta)
     if meta.get("glp.stream_convention") not in (
             None, "single", "mean", "per_stream", "concat"):
         raise GlpV5Error("unknown stream_convention %r" %
@@ -526,7 +565,7 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
         if _bool(meta.get("glp.orthonormal", "false")) is False:
             raise GlpV5Error("basis requires glp.orthonormal = true")
         layers = sorted({_ints(name)[0] for name in tensors
-                         if name.startswith("basis.Q.")})
+                         if name.startswith("basis.Q.") and _ints(name)})
         if not layers:
             raise GlpV5Error("basis has no basis.Q tensors")
         for name in tensors:
@@ -550,18 +589,27 @@ def validate(meta: Dict[str, str], tensors: Iterable[str]) -> None:
 
     directions = set(_direction_layers(tensors))
     basis_layers = set(layers) if mode == "basis" else set()
+    by_layer = {}
+    for layer, direction in directions:
+        by_layer.setdefault(layer, set()).add(direction)
+    for layer, present in by_layer.items():
+        for direction in range(rank):
+            if direction not in present:
+                raise GlpV5Error("layer %d is missing direction %d" %
+                                 (layer, direction))
     for name in tensors:
-        parts = name.split(".")
-        if name.startswith(("probe.", "target.")) or \
-                name.startswith("gate."):
-            if len(parts) > 2 and parts[-1] == "0":
-                raise GlpV5Error("explicit .0 is not a v5 name: %s" % name)
-        if name.startswith("direction.") and len(parts) > 2 and \
-                parts[-1] == "0":
-            raise GlpV5Error("explicit direction component .0: %s" % name)
         ints = _ints(name)
         layer = ints[0] if ints else -1
         index = ints[1] if len(ints) > 1 else 0
+        if name.startswith(("probe.", "target.")) or \
+                name.startswith("gate."):
+            if len(ints) >= 2 and ints[1] == 0:
+                raise GlpV5Error("explicit .0 is not a v5 name: %s" % name)
+        if name.startswith("direction."):
+            if len(ints) >= 2 and ints[1] == 0:
+                raise GlpV5Error("explicit direction component .0: %s" % name)
+            if len(ints) >= 2 and ints[1] >= rank:
+                raise GlpV5Error("direction index >= rank: %s" % name)
         if name.startswith("probe.") and (layer, index) not in directions:
             raise GlpV5Error("probe without direction: %s" % name)
         if name.startswith("target.") and (layer, index) not in directions:

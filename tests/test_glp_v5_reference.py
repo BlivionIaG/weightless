@@ -506,5 +506,58 @@ class Hardening(unittest.TestCase):
                          ["direction.1", "gate.w.1", "gate.b.1"])
 
 
+class ThirdReviewGaps(unittest.TestCase):
+    def test_layer_zero_target_and_gate_names_are_valid(self):
+        ref.validate({"glp.spec_version": "5", "glp.mode": "set",
+                      "glp.hook_point": "residual_stream_post_layer"},
+                     ["direction.0", "target.pos.0", "target.neg.0"])
+        ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                      "glp.hook_point": "residual_stream_post_layer",
+                      "glp.gate": "linear"},
+                     ["direction.0", "gate.w.0", "gate.b.0"])
+
+    def test_direction_component_rank(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add"},
+                         ["direction.1", "direction.1.1"])
+        ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                      "glp.rank": "2", "glp.orthonormal": "true"},
+                     ["direction.1", "direction.1.1"])
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                          "glp.rank": "2", "glp.orthonormal": "true"},
+                         ["direction.1"])
+
+    def test_masked_posterior_still_checks_sigma(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.gate_posterior([0.0], [0.0], [0.0], [0.0],
+                               [float("inf")], [1.0])
+
+    def test_set_rejects_nonfinite_h(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.set_coordinate([float("inf"), 0.0], [1.0, 0.0],
+                               1.0, -1.0, 0.0)
+        with self.assertRaises(ref.GlpV5Error):
+            ref.set_rank([float("inf"), 0.0],
+                         [[1.0, 0.0], [0.0, 1.0]],
+                         [1.0, 1.0], [-1.0, -1.0], [0.0, 0.0])
+
+    def test_malformed_names_rejected(self):
+        for name in ("direction.foo", "target.foo.1",
+                     "gate.foo.1", "basis.foo.1"):
+            with self.assertRaises(ref.GlpV5Error):
+                ref.validate({"glp.spec_version": "5", "glp.mode": "add"},
+                             [name])
+
+    def test_scales_syntax_without_relu(self):
+        for meta in ({"glp.dir_scales": "nan"},
+                     {"glp.layer_scales": "1"},
+                     {"glp.layer_scales": "1:inf"}):
+            with self.assertRaises(ref.GlpV5Error):
+                ref.validate(dict({"glp.spec_version": "5",
+                                   "glp.mode": "project"}, **meta),
+                             ["direction.1"])
+
+
 if __name__ == "__main__":
     unittest.main()
