@@ -12,8 +12,8 @@
 | Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
 
 > **Draft v5 (proposal, not the current format):**
-> [GLP-v5.md](GLP-v5.md) adds centered ablation, parameterized steering,
-> memoryless gates, basis composition, and an optional logits site.
+> [GLP-v5.md](GLP-v5.md) adds parameterized strength (`set`), basis
+> composition, and memoryless gates for `add`/`project`.
 
 A **GLP vector** (GGUF Layer Projection — put your model on GLP and it comes
 back weightless) is a few hundred KB of per-layer directions that change

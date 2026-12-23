@@ -360,8 +360,14 @@ class Conformance(Helpers):
             ref.validate({"glp.spec_version": "5", "glp.mode": "add"},
                          ["direction.1", "probe.1"])
         with self.assertRaises(ref.GlpV5Error):
-            ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
                           "glp.layer_biases": "1:0.1"}, ["direction.1"])
+        # v4 rule 15: a bias without probe.* is valid in project mode.
+        ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+                      "glp.layer_biases": "1:0.1"}, ["direction.1"])
+        ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+                      "glp.layer_biases": "1:0.1"},
+                     ["direction.1", "probe.1"])
 
     def test_enabled_is_validated(self):
         ref.validate({"glp.spec_version": "5", "glp.mode": "add",
@@ -369,6 +375,135 @@ class Conformance(Helpers):
         with self.assertRaises(ref.GlpV5Error):
             ref.validate({"glp.spec_version": "5", "glp.mode": "add",
                           "glp.enabled": "maybe"}, ["direction.1"])
+
+
+class Hardening(unittest.TestCase):
+    def test_set_coordinate_requires_unit_direction(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.set_coordinate([1.0, 0.0], [2.0, 0.0], 1.0, -1.0, 0.0)
+        with self.assertRaises(ref.GlpV5Error):
+            ref.set_coordinate([1.0, 0.0], [float("nan"), 0.0],
+                               1.0, -1.0, 0.0)
+
+    def test_nan_is_rejected_in_orthonormal_and_solve(self):
+        self.assertFalse(ref.is_orthonormal([[float("nan"), 0.0]]))
+        with self.assertRaises(ref.GlpV5Error):
+            ref.solve([[float("nan")]], [1.0])
+        with self.assertRaises(ref.GlpV5Error):
+            ref.condition_inf([[float("nan")]])
+
+    def test_posterior_rejects_nonfinite_sigma(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.gate_posterior([0.0], [1.0], [0.0], [0.0],
+                               [float("inf")], [1.0])
+
+    def test_unknown_clamp_and_stream(self):
+        for meta in ({"glp.clamp": "tanh"},
+                     {"glp.stream_convention": "weird"}):
+            with self.assertRaises(ref.GlpV5Error):
+                ref.validate(dict({"glp.spec_version": "5",
+                                   "glp.mode": "project"}, **meta),
+                             ["direction.1"])
+
+    def test_gate_subkeys_without_gate(self):
+        for key in ("glp.gate.activation", "glp.gate.hard"):
+            with self.assertRaises(ref.GlpV5Error):
+                ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                              key: "x"}, ["direction.1"])
+
+    def test_rank_and_orthonormal_apply_to_add(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                          "glp.rank": "2"},
+                         ["direction.1", "direction.1.1"])
+        ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                      "glp.rank": "2", "glp.orthonormal": "true"},
+                     ["direction.1", "direction.1.1"])
+
+    def test_set_and_basis_reject_scales_and_bad_alpha_default(self):
+        set_tensors = ["direction.1", "target.pos.1", "target.neg.1"]
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "set",
+                          "glp.dir_scales": "1"}, set_tensors)
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "set",
+                          "glp.alpha_default": "1.5"}, set_tensors)
+        basis_tensors = ["basis.Q.1.0", "basis.target.pos.1",
+                         "basis.target.neg.1"]
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "basis",
+                          "glp.rank": "1", "glp.orthonormal": "true",
+                          "glp.layer_scales": "1:0.5"}, basis_tensors)
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "basis",
+                          "glp.rank": "1", "glp.orthonormal": "true",
+                          "glp.alpha_default": "-1.5"}, basis_tensors)
+
+    def test_basis_q_requires_j_and_v_has_no_j(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "basis",
+                          "glp.rank": "1", "glp.orthonormal": "true"},
+                         ["basis.Q.1", "basis.target.pos.1",
+                          "basis.target.neg.1"])
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "basis",
+                          "glp.rank": "1", "glp.orthonormal": "true"},
+                         ["basis.Q.1.0", "basis.V.1.0",
+                          "basis.target.pos.1", "basis.target.neg.1"])
+
+    def test_explicit_zero_component_rejected(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add"},
+                         ["direction.1.0"])
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+                          "glp.gate": "linear"},
+                         ["direction.1", "probe.1.0",
+                          "gate.w.1", "gate.b.1"])
+
+    def test_probe_without_direction_rejected(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "project"},
+                         ["probe.1"])
+
+    def test_gate_type_mismatch_rejected(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                          "glp.gate": "linear"},
+                         ["direction.1", "gate.mask.1",
+                          "gate.w.1", "gate.b.1"])
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                          "glp.gate": "posterior"},
+                         ["direction.1", "gate.w.1", "gate.b.1",
+                          "gate.mask.1", "gate.mu_trigger.1",
+                          "gate.mu_base.1", "gate.sigma_trigger.1",
+                          "gate.sigma_base.1"])
+
+    def test_layer_scales_requires_colon(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "project",
+                          "glp.clamp": "relu",
+                          "glp.layer_scales": "1"}, ["direction.1"])
+
+    def test_spec_version_and_rank_are_wrapped(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "x", "glp.mode": "add"},
+                         ["direction.1"])
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                          "glp.rank": "x"}, ["direction.1"])
+
+    def test_v4_allows_absent_mode_and_clamp_tau(self):
+        ref.validate({"glp.spec_version": "4",
+                      "glp.clamp_tau": "0.5"}, ["direction.1"])
+
+    def test_gate_at_fold_site_rejected(self):
+        with self.assertRaises(ref.GlpV5Error):
+            ref.validate({"glp.spec_version": "5", "glp.mode": "add",
+                          "glp.gate": "linear",
+                          "glp.hook_point": "hc_fold_pre_engram"},
+                         ["direction.1", "gate.w.1", "gate.b.1"])
 
 
 if __name__ == "__main__":
